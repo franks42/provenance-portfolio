@@ -5,6 +5,7 @@
 ;;
 ;; Options:
 ;;   --format tree|json|edn   output (default tree: indented text)
+;;   --tui                    interactive tree in the terminal (mouse and keyboard)
 ;;   --no-groups              don't look for group accounts the addresses control
 ;;   --no-prices              skip USD valuation
 ;;   --activity               add recent transactions per account (slower)
@@ -22,12 +23,13 @@
             [promesa.core :as p]
             [portfolio.chain :as c]
             [portfolio.activity :as act]
-            [portfolio.tree :as t]))
+            [portfolio.tree :as t]
+            [portfolio.tui :as tui]))
 
 (def config (atom nil))
 
 (def usage
-  (str "Usage: npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn] [--no-groups] [--no-prices] [--activity]\n"
+  (str "Usage: npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn | --tui] [--no-groups] [--no-prices] [--activity]\n"
        "                                          [--config endpoints.edn] [--accounts FILE|-] ADDRESS[~label] ...\n"))
 
 ;; ============================================================ args & config
@@ -79,6 +81,7 @@
       (= a "--accounts") (if (seq more)
                            (recur (rest more) (assoc o :accounts-from (first more)))
                            (assoc o :error "--accounts needs a file, or - for stdin"))
+      (= a "--tui") (recur more (assoc o :tui? true))
       (= a "--no-groups") (recur more (assoc o :groups? false))
       (= a "--no-prices") (recur more (assoc o :prices? false))
       (= a "--activity") (recur more (assoc o :activity? true))
@@ -200,7 +203,9 @@
       (seq (:children node))
       (assoc :children (mapv #(node->data infos prices reps %) (:children node))))))
 
-(defn tree-text [infos prices node depth]
+(defn node-texts
+  "[amount usd] of a tree node as text, nil when it has none."
+  [infos prices node]
   (let [[d v] (:amount node)
         sym (when d (:symbol (get infos d)))
         amt (cond d (let [f (c/fmt-amount infos d v 2)] (str (:amount f) " " (:symbol f)))
@@ -208,7 +213,11 @@
         usd (cond (:usd node) (str (usd-str (:usd node))
                                    (when (get-in prices [sym :estimated?]) " est.")
                                    (when (get-in prices [sym :assumed?]) " assumed"))
-                  (and d (not (:overlay? node))) "no market")
+                  (and d (not (:overlay? node))) "no market")]
+    [amt usd]))
+
+(defn tree-text [infos prices node depth]
+  (let [[amt usd] (node-texts infos prices node)
         line (str (apply str (repeat depth "  "))
                   (when (:warn? node) "! ")
                   (:label node)
@@ -217,7 +226,47 @@
                   (when (:note node) (str "  — " (:note node))))]
     (cons line (mapcat #(tree-text infos prices % (inc depth)) (:children node)))))
 
-(defn report [{:keys [result prices activity]} names fmt]
+(defn access-rows
+  "Who else can act on an account, as rows for the interactive tree."
+  [infos name-fn id {:keys [grants group]}]
+  (vec (concat
+        (when group
+          (cons {:id (str id "/group") :label (str "group " (:group-id group) ", threshold " (:threshold group))}
+                (for [{:keys [address weight]} (:members group)]
+                  {:id (str id "/member/" address) :label (str "member " (name-fn address) " (weight " weight ")")})))
+        (map-indexed
+         (fn [i g]
+           {:id (str id "/grant/" i)
+            :label (str (name-fn (:grantee g)) " may " (last (str/split (str (:msg g)) #"\.")))
+            :amt (when (seq (:limit g)) (str "limit " (act/coins-str infos (:limit g))))
+            :warn? (nil? (:expiration g))
+            :note (if-let [e (:expiration g)] (str "until " (subs e 0 10)) "never expires")})
+         grants))))
+
+(defn tui-row
+  "Tree node -> row for portfolio.tui."
+  [{:keys [infos px reps name-fn] :as m} node]
+  (let [[amt usd] (node-texts infos px node)
+        rep (get reps (:address node))
+        errs (when (= (:id node) (str "acct/" (:address node))) (keys (:errors rep)))]
+    (merge (select-keys node [:id :label :note :overlay?])
+           {:amt amt :usd usd :warn? (boolean (or (:warn? node) (seq errs)))
+            :children (if (= :access (:content node))
+                        (access-rows infos name-fn (:id node) rep)
+                        (mapv #(tui-row m %) (:children node)))}
+           (when (seq errs) {:note (str "partial data: could not load " (str/join ", " (sort (map name errs))))}))))
+
+(defn estimated-text [meta]
+  (when-let [e (not-empty (get-in meta [:prices :estimated]))]
+    (str "Estimated prices (no Figure market): "
+         (str/join ", " (for [[s v] (sort e)] (str s " $" v))))))
+
+(defn head-text [head]
+  (str "Block " (:height head) " · " (:time head) " · " (:chain-id head) " · data unverified (REST)"))
+
+(defn prepare
+  "Loaded data -> what every output format needs."
+  [{:keys [result prices activity]} names]
   (let [infos (:denoms result)
         px    (:prices prices)
         name-fn (fn [a] (if-let [l (get names a)] (str l " " (last4 a)) (last4 a)))
@@ -242,17 +291,28 @@
                :warnings (vec (concat (:warnings result)
                                       (for [{:keys [symbol market fixed]} alarms]
                                         (str symbol " trades at $" market ", away from its $" fixed " value"))))}]
+    {:infos infos :px px :tree tree :reps reps :head head :meta meta :name-fn name-fn
+     :price-error (:error prices)}))
+
+(defn tui-view [data names]
+  (let [{:keys [tree head meta price-error] :as m} (prepare data names)]
+    {:title (head-text head)
+     :incomplete? (:incomplete meta)
+     :warnings (cond->> (:warnings meta) price-error (cons (str "Prices unavailable: " price-error)))
+     :notes (remove nil? [(estimated-text meta)])
+     :tree (tui-row m tree)}))
+
+(defn report [data names fmt]
+  (let [{:keys [infos px tree reps head meta price-error]} (prepare data names)]
     (case fmt
       "json" (js/JSON.stringify (clj->js (assoc meta :tree (node->data infos px reps tree))) nil 2)
       "edn"  (pr-str (assoc meta :tree (node->data infos px reps tree)))
       (str/join "\n"
-                (concat [(str "Block " (:height head) " · " (:time head) " · " (:chain-id head) " · data unverified (REST)")]
+                (concat [(head-text head)]
                         (when (:incomplete meta) ["! INCOMPLETE: some data could not be loaded, totals may be too low (see warnings below)"])
                         (tree-text infos px tree 0)
-                        (when-let [e (not-empty (get-in meta [:prices :estimated]))]
-                          [(str "Estimated prices (no Figure market): "
-                                (str/join ", " (for [[s v] (sort e)] (str s " $" v))))])
-                        (when (:error prices) [(str "Prices unavailable: " (:error prices))])
+                        (when-let [s (estimated-text meta)] [s])
+                        (when price-error [(str "Prices unavailable: " price-error)])
                         (map #(str "! " %) (:warnings meta)))))))
 
 ;; ============================================================ main
@@ -266,14 +326,17 @@
       (not (#{"tree" "json" "edn"} (:format o)))
       (do (binding [*print-fn* *print-err-fn*] (println "Unknown format" (:format o))) (js/process.exit 2))
       :else
-      (let [cfg (load-config (or (:config o) (default-config-path)))]
+      (let [cfg   (load-config (or (:config o) (default-config-path)))
+            names (into {} (keep (fn [{:keys [address label]}] (when label [address label]))) (:accounts o))]
         (reset! config cfg)
-        (-> (load-all cfg o)
-            (p/then (fn [data]
-                      (println (report data (into {} (keep (fn [{:keys [address label]}] (when label [address label]))) (:accounts o))
-                                       (:format o)))))
-            (p/catch (fn [e]
-                       (binding [*print-fn* *print-err-fn*] (println "Failed:" (ex-message e)))
-                       (js/process.exit 1))))))))
+        (if (:tui? o)
+          (tui/run (fn [refresh?]
+                     (when refresh? (c/reset-caches!))
+                     (p/let [data (load-all cfg o)] (tui-view data names))))
+          (-> (load-all cfg o)
+              (p/then (fn [data] (println (report data names (:format o)))))
+              (p/catch (fn [e]
+                         (binding [*print-fn* *print-err-fn*] (println "Failed:" (ex-message e)))
+                         (js/process.exit 1)))))))))
 
 (main (vec *command-line-args*))
