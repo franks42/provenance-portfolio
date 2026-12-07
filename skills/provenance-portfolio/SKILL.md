@@ -41,7 +41,9 @@ into files, commits or logs unless the user asks. Refer to accounts by the last
 ## Reading the output
 
 Tree: Portfolio > accounts (largest first) > asset classes > assets > breakdown,
-then "All accounts" (the same holdings combined across accounts).
+then "All accounts" (the same holdings combined across accounts) and
+"exchange rates" (USD per unit of each held asset and where the price comes
+from; JSON `usd-per-unit`).
 
 Asset classes: Stocks, Stable / fiat, Tradable crypto (has a Figure Markets
 price), Untradable crypto (no Figure market), Prime lending.

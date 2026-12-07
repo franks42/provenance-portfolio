@@ -7,6 +7,7 @@
      :label     text
      :amount    [denom BigInt] (optional)
      :usd       BigInt with 18 implied decimals, or nil
+     :usd-text  text for the USD column instead of :usd, e.g. an exchange rate (optional)
      :note      short muted text (optional)
      :overlay?  true for views that restate other numbers (vesting, free to move);
                 they are never added into a parent's value
@@ -294,6 +295,35 @@
         kids   (sort-nodes (remove nil? (conj cats prime)))]
     {:id id :label "All accounts" :usd (sum-usd kids) :children kids :overlay? true}))
 
+;; ============================================================ exchange rates
+
+(defn rate-text
+  "Price string -> \"$1,470.42\" or \"$0.00600012\": more decimals for small prices."
+  [p]
+  (let [v     (c/dec->big p 18)
+        [i f] (str/split (c/big->dec v 18 (if (< v (c/pow10 18)) 8 4)) #"\." 2)
+        f     (str f)]
+    (str "$" (c/group3 (str i "." f (subs "00" 0 (max 0 (- 2 (count f)))))))))
+
+(defn rates-node
+  "The prices behind the USD values: one row per held asset, largest holding first."
+  [{:keys [infos prices] :as cx} {:keys [totals]}]
+  (when prices
+    (let [held (c/merge-coins (or (:holdings totals) {}) (or (:prime totals) {}))
+          syms (reduce (fn [m [d v]]
+                         (let [x (usd cx d v)]
+                           (update m (or (:symbol (get infos d)) d) (fn [o] (if (and o x) (+ o x) (or x o))))))
+                       {}
+                       (remove (fn [[d v]] (or (nft? d) (not (c/big-pos? v)))) held))]
+      (when (seq (dissoc syms "USD"))
+        {:id "rates" :label "exchange rates" :overlay? true :note "USD per unit, as used for the values above"
+         :children (vec (for [{:keys [sym usd]} (sort-nodes (for [[s x] (dissoc syms "USD")] {:sym s :usd x}))
+                              :let [px (when usd (get prices sym))]]
+                          {:id (str "rates/" sym) :label (str "USD/" sym) :overlay? true
+                           :usd-text (if px (rate-text (:usd px)) "no price")
+                           :rate (when px (:usd px))
+                           :note (if px (:source px) "not in totals")}))}))))
+
 ;; ============================================================ whole portfolio
 
 (defn portfolio-tree
@@ -301,6 +331,8 @@
   [cx result]
   (let [reports (:reports result)
         accts   (sort-nodes (map #(account-node cx %) reports))
-        usd-tot (sum-usd accts)]
+        usd-tot (sum-usd accts)
+        rates   (rates-node cx result)]
     {:id "pf" :label "Portfolio" :usd usd-tot
-     :children (conj accts (all-accounts-node cx reports))}))
+     :children (cond-> (conj accts (all-accounts-node cx reports))
+                 rates (conj rates))}))

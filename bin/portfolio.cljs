@@ -178,6 +178,7 @@
       (and a (nil? (:usd node)) (not (:overlay? node))) (assoc :usd nil :unpriced true)
       (:estimated? px)     (assoc :price-estimated-from (:source px))
       (:assumed? px)       (assoc :price-assumed true)
+      (:rate node)         (assoc :usd-per-unit (:rate node))
       (:note node)         (assoc :note (:note node))
       (:overlay? node)     (assoc :overlay true)
       (:warn? node)        (assoc :warning true)
@@ -210,7 +211,8 @@
         sym (when d (:symbol (get infos d)))
         amt (cond d (let [f (c/fmt-amount infos d v 2)] (str (:amount f) " " (:symbol f)))
                   (:amount-text node) (str (:amount-text node) " " (:amount-sym node)))
-        usd (cond (:usd node) (str (usd-str (:usd node))
+        usd (cond (:usd-text node) (:usd-text node)
+                  (:usd node) (str (usd-str (:usd node))
                                    (when (get-in prices [sym :estimated?]) " est.")
                                    (when (get-in prices [sym :assumed?]) " assumed"))
                   (and d (not (:overlay? node))) "no market")]

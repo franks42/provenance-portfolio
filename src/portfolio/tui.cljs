@@ -48,15 +48,24 @@
 (defn branch-ids [row]
   (when (seq (:children row)) (cons (:id row) (mapcat branch-ids (:children row)))))
 
-(defn row-line [cols open selected? {:keys [id label amt usd note depth warn? overlay? children]}]
+(defn row-parts
+  "A row's text fitted to the pane. :cut? when some of it doesn't fit."
+  [cols open {:keys [id label note depth children]}]
   (let [amt?  (>= cols 70)
         aw    (if amt? 26 0)
         uw    (if (>= cols 40) 18 14)
         lw    (max 1 (- cols aw uw 1))
         caret (cond (empty? children) "  " (open id) "▾ " :else "▸ ")
-        left  (fit (str (apply str (repeat (* 2 depth) " ")) caret (clean label)) lw)
+        full  (str (apply str (repeat (* 2 depth) " ")) caret (clean label))
+        left  (fit full lw)
         room  (- lw (count left) 2)
-        nt    (if (and note (> room 6)) (str "  " (fit (clean note) room)) "")
+        note  (clean note)
+        nt    (if (and (seq note) (> room 6)) (str "  " (fit note room)) "")]
+    {:amt? amt? :aw aw :uw uw :lw lw :left left :nt nt
+     :cut? (or (not= full left) (and (seq note) (not= nt (str "  " note))))}))
+
+(defn row-line [cols open selected? {:keys [amt usd depth warn? overlay?] :as row}]
+  (let [{:keys [amt? aw uw lw left nt]} (row-parts cols open row)
         gap   (apply str (repeat (- lw (count left) (count nt)) " "))
         right (str (when amt? (lpad (clean amt) aw)) (lpad (clean usd) uw))]
     (if selected?
@@ -102,6 +111,33 @@
                          (>= idx (+ top body)) (inc (- idx body))
                          :else top))))
 
+(defn row-at
+  "The row on screen line y (from 1), or nil."
+  [st y]
+  (let [{:keys [header top vis body]} (layout st (size))
+        i (- y 1 (count header))]
+    (when (< -1 i body) (get vis (+ top i)))))
+
+(defn popup
+  "Box with the full text of the row under the mouse, just below that row (above
+   it when there's no room), or nil. Uses absolute cursor positions."
+  [{:keys [hover] :as st} [cols rows]]
+  (let [{:keys [id y]} hover
+        row (when hover (row-at st y))]
+    (when (and row (= id (:id row)) (>= cols 24))
+      (let [x     (min (+ 3 (* 2 (:depth row))) (- cols 20)) ; keeps at least 16 columns of text
+            w     (min 72 (- cols x 4))
+            text  (take (max 1 (- rows 4))
+                        (mapcat #(wrap (clean %) w) (remove str/blank? [(:label row) (:note row)])))
+            w     (apply max (map count text))
+            bar   (apply str (repeat (+ w 2) "─"))
+            box   (concat [(str "┌" bar "┐")] (for [t text] (str "│ " (pad t w) " │")) [(str "└" bar "┘")])
+            h     (count box)
+            y0    (cond (<= (+ y h) rows) (inc y)
+                        (pos? (- y h)) (- y h)
+                        :else (max 1 (inc (- rows h))))]
+        (apply str (map-indexed (fn [i l] (str ESC "[" (+ y0 i) ";" x "H" (sgr "0;36" l))) box))))))
+
 (defn- draw! []
   (let [[cols _ :as sz] (size)
         st @state
@@ -110,9 +146,9 @@
                           (take body (drop top vis)))
         fill (repeat (- body (count rows)) "")]
     (.write js/process.stdout
-            (str ESC "[H"
+            (str ESC "[?2026h" ESC "[H" ; synchronized update: no flicker where supported
                  (str/join "\r\n" (map #(str ESC "[0m" ESC "[2K" %) (concat header rows fill footer)))
-                 ESC "[J"))))
+                 ESC "[J" (popup st sz) ESC "[?2026l"))))
 
 ;; ============================================================ actions
 
@@ -145,11 +181,20 @@
         :collapse (assoc st :open #{(:id (:tree (:view st)))} :sel (:id (:tree (:view st))) :top 0)
         st))))
 
+(defn hover
+  "Mouse at x, y: remember the row there if its text is cut off. Returns st itself
+   when nothing changes, so most mouse movement needs no redraw."
+  [st x y]
+  (let [[cols _] (size)
+        row (row-at st y)
+        {:keys [cut? lw]} (when row (row-parts cols (:open st) row))
+        h   (when (and cut? (<= x lw)) {:id (:id row) :y y})]
+    (if (= h (:hover st)) st (assoc st :hover h))))
+
 (defn click [st y]
-  (let [{:keys [header top vis body]} (layout st (size))
-        i   (- y 1 (count header))
-        row (when (< -1 i body) (get vis (+ top i)))]
-    (cond-> st
+  (let [{:keys [top]} (layout st (size))
+        row (row-at st y)]
+    (cond-> (dissoc st :hover)
       row (assoc :sel (:id row) :top top)
       (seq (:children row)) (toggle (:id row)))))
 
@@ -163,12 +208,13 @@
   (js/RegExp. (str ESC "\\[<\\d+;\\d+;\\d+[Mm]|" ESC "\\[[0-9;]*[A-Za-z~]|" ESC "O[A-Za-z]|[^]") "g"))
 
 (defn parse-input
-  "Terminal input -> actions: keywords, or [:click y]."
+  "Terminal input -> actions: keywords, [:click y] or [:hover x y]."
   [s]
   (keep (fn [t]
-          (if-let [[_ b y k] (re-matches (js/RegExp. (str ESC "\\[<(\\d+);\\d+;(\\d+)([Mm])")) t)]
+          (if-let [[_ b x y k] (re-matches (js/RegExp. (str ESC "\\[<(\\d+);(\\d+);(\\d+)([Mm])")) t)]
             (when (= "M" k)
-              (case b "0" [:click (js/parseInt y)] "64" :wheel-up "65" :wheel-down nil))
+              (case b "0" [:click (js/parseInt y)] "64" :wheel-up "65" :wheel-down
+                "35" [:hover (js/parseInt x) (js/parseInt y)] nil))
             (keymap (if (str/starts-with? t ESC) (subs t 1) t))))
         (or (.match s token-re) [])))
 
@@ -181,9 +227,10 @@
         input   (try (tty/ReadStream. (fs/openSync "/dev/tty" "r")) (catch :default _ nil))
         timer   (atom nil)
         pending (atom "")
+        unhover (atom nil)
         restore (fn []
                   (try (.setRawMode input false) (catch :default _ nil))
-                  (try (fs/writeSync 1 (str ESC "[?1006l" ESC "[?1000l" ESC "[?7h" ESC "[?25h" ESC "[0m" ESC "[?1049l"))
+                  (try (fs/writeSync 1 (str ESC "[?1006l" ESC "[?1003l" ESC "[?1000l" ESC "[?7h" ESC "[?25h" ESC "[0m" ESC "[?1049l"))
                        (catch :default _ nil)))
         load!   (fn [refresh?]
                   (when-not (:loading-since @state)
@@ -203,14 +250,21 @@
                   (let [s   (str @pending d)
                         ;; an escape sequence may arrive in pieces
                         cut (.search s (js/RegExp. (str ESC "(\\[<?[0-9;]*|O)?$")))
-                        now (if (neg? cut) s (subs s 0 cut))]
+                        now (if (neg? cut) s (subs s 0 cut))
+                        before @state]
                     (reset! pending (if (neg? cut) "" (subs s cut)))
                     (doseq [a (parse-input now)]
                       (cond (= :quit a) (js/process.exit 0)
                             (= :refresh a) (load! true)
+                            (and (vector? a) (= :hover (first a)))
+                            (do (swap! state hover (nth a 1) (nth a 2))
+                                ;; terminals don't say when the mouse leaves the pane
+                                (js/clearTimeout @unhover)
+                                (when (:hover @state)
+                                  (reset! unhover (js/setTimeout #(do (swap! state dissoc :hover) (draw!)) 8000))))
                             (vector? a) (swap! state click (second a))
-                            :else (swap! state act a)))
-                    (draw!)))]
+                            :else (swap! state #(act (dissoc % :hover) a))))
+                    (when-not (identical? before @state) (draw!))))]
     (if-not (and input (.-isTTY js/process.stdout))
       (do (binding [*print-fn* *print-err-fn*] (println "--tui needs an interactive terminal"))
           (js/process.exit 2))
@@ -223,5 +277,5 @@
         (.on input "error" #(js/process.exit 1))
         (.on input "end" #(js/process.exit 0))
         (.on js/process.stdout "resize" draw!)
-        (.write js/process.stdout (str ESC "[?1049h" ESC "[?25l" ESC "[?7l" ESC "[?1000h" ESC "[?1006h" ESC "[2J"))
+        (.write js/process.stdout (str ESC "[?1049h" ESC "[?25l" ESC "[?7l" ESC "[?1000h" ESC "[?1003h" ESC "[?1006h" ESC "[2J"))
         (load! false)))))

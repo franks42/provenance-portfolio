@@ -506,7 +506,8 @@
                         (:amount-text node) [:span.amt (:amount-text node) " " [:span.sym (:amount-sym node)]])]
       [:span.tusd (when (and d (get-in @app [:prices :prices (:symbol (get infos d)) :estimated?]))
                     [:span.badge {:title (get-in @app [:prices :prices (:symbol (get infos d)) :source])} "est."])
-                  (cond (:usd node) (usd-str (:usd node))
+                  (cond (:usd-text node) (:usd-text node)
+                        (:usd node) (usd-str (:usd node))
                         (and d (not (:overlay? node))) [:span.muted "no market"]
                         :else "")]]
      (when open?
