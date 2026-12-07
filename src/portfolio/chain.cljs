@@ -71,6 +71,17 @@
 ;; ============================================================ HTTP layer
 
 (def max-in-flight 8)
+(def request-timeout-ms 15000)
+
+(defn fetch-t
+  "js/fetch that gives up after request-timeout-ms (also while reading the body)."
+  [url opts]
+  (js/fetch url (clj->js (assoc opts :signal (js/AbortSignal.timeout request-timeout-ms)))))
+
+;; {base-url n}: consecutive timeouts per endpoint. An endpoint that keeps timing
+;; out is skipped while others remain, so it can't delay every request in turn.
+(defonce ^:private timeouts (atom {}))
+(defn- stalled? [base] (<= 3 (get @timeouts base 0)))
 (defonce ^:private limiter (atom {:active 0 :queue []}))
 
 (defn- run-next! []
@@ -106,29 +117,38 @@
 
 (defn- fetch-once
   "One GET against one endpoint. Resolves to parsed JSON (keywordized), or ::none
-   for an allowed 404/not-found. Rejects with ex-data {:retry? bool}."
-  [base path headers allow-404]
+   for an allowed 404/not-found. Rejects with ex-data {:retry? bool}.
+   skip-stalled?: reject at once if the endpoint keeps timing out."
+  [base path headers allow-404 skip-stalled?]
   (limited
    (fn []
-     (-> (js/fetch (str base path) (clj->js {:headers (merge {"Accept" "application/json"} headers)}))
-         (.then (fn [resp]
-                  (let [st (.-status resp)]
-                    (cond
-                      (= 200 st) (.then (.json resp) #(js->clj % :keywordize-keys true))
-                      (and allow-404 (= 404 st)) ::none
-                      :else (.then (.text resp) #(error-response st path % allow-404))))))))))
+     (if (and skip-stalled? (stalled? base)) ; checked when the request leaves the queue
+       (js/Promise.reject (ex-info "skipped (keeps timing out)" {:retry? true}))
+       (-> (fetch-t (str base path) {:headers (merge {"Accept" "application/json"} headers)})
+           (.then (fn [resp]
+                    (let [st (.-status resp)]
+                      (cond
+                        (= 200 st) (.then (.json resp) #(js->clj % :keywordize-keys true))
+                        (and allow-404 (= 404 st)) ::none
+                        :else (.then (.text resp) #(error-response st path % allow-404))))))
+           (.then (fn [v] (swap! timeouts dissoc base) v)
+                  (fn [e]
+                    (if (= "TimeoutError" (.-name e))
+                      (do (swap! timeouts update base (fnil inc 0))
+                          (throw (ex-info (str "no response in " (/ request-timeout-ms 1000) " s") {:retry? true})))
+                      (throw e)))))))))
 
 (defn- sleep [ms] (js/Promise. (fn [resolve] (js/setTimeout resolve ms))))
 
 (defn get-json
   "GET path from ctx's endpoints in order. A 429 is retried on the same endpoint
-   with backoff (up to 3 times); network errors and 5xx fall through to the next
+   with backoff (up to 3 times); network errors, timeouts and 5xx fall through to the next
    endpoint; other 4xx are final. Returns nil for an allowed 404/not-found."
   ([ctx path] (get-json ctx path {}))
   ([ctx path {:keys [allow-404 headers]}]
    (letfn [(attempt [eps tries errs]
              (if-let [ep (first eps)]
-               (-> (fetch-once (:rest ep) path headers allow-404)
+               (-> (fetch-once (:rest ep) path headers allow-404 (some? (next eps)))
                    (p/then #(if (= ::none %) nil %))
                    (p/catch (fn [e]
                               (cond
@@ -169,7 +189,8 @@
 
 (defn denom-info
   "Display info for a denom from on-chain metadata: {:symbol :exponent :name :description}.
-   IBC denoms resolve to their trace (no exponent known). Unknown -> nil."
+   IBC denoms resolve to their trace (no exponent known). Unknown -> nil;
+   {:failed? true} when the lookup failed."
   [ctx denom]
   (or (get @denom-cache denom)
       (let [pr (cond
@@ -211,7 +232,7 @@
                       :exponent (or (:exponent u) 0)
                       :name (:name md)
                       :description (:description md)})))
-            pr (p/catch pr (fn [_] (swap! denom-cache dissoc denom) nil))]
+            pr (p/catch pr (fn [_] (swap! denom-cache dissoc denom) {:failed? true}))]
         (swap! denom-cache assoc denom pr)
         pr)))
 
@@ -380,7 +401,8 @@
 (defonce ^:private bond-denom (atom nil))
 (defn- get-bond-denom [ctx]
   (or @bond-denom
-      (let [pr (p/let [r (get-json ctx "/cosmos/staking/v1beta1/params")] (get-in r [:params :bond_denom]))]
+      (let [pr (p/let [r (get-json ctx "/cosmos/staking/v1beta1/params")] (get-in r [:params :bond_denom]))
+            pr (p/catch pr (fn [e] (reset! bond-denom nil) (p/rejected e)))]
         (reset! bond-denom pr) pr)))
 
 (defn address-report
@@ -438,12 +460,30 @@
      :errors errors}))
 
 (defn empty-report?
-  "No assets besides metadata scope NFTs (e.g. KYC passport records) and no Prime positions."
+  "No assets besides metadata scope NFTs (e.g. KYC passport records) and no Prime positions.
+   A report with failed sections doesn't count as empty: we don't know."
   [r]
-  (and (empty? (remove (fn [[d _]] (str/starts-with? d "nft/")) (non-zero (or (:total r) {}))))
+  (and (empty? (:errors r))
+       (empty? (remove (fn [[d _]] (str/starts-with? d "nft/")) (non-zero (or (:total r) {}))))
        (empty? (:prime r))))
 
 ;; ============================================================ whole portfolio
+
+(defn- last4 [a] (str "…" (subs a (- (count a) 4))))
+
+(defn- load-warnings
+  "What couldn't be loaded, so totals may be too low. Short texts without full
+   addresses; the details are in each report's :errors."
+  [addrs pools found reports denoms]
+  (vec (concat
+        (for [pl pools :when (:error pl)]
+          (str "Prime pool " (last4 (:pool pl)) " could not be read; any position in it is missing"))
+        (for [[a r] (map vector addrs found) :when (:error r)]
+          (str (last4 a) ": group account lookup failed; accounts it controls may be missing"))
+        (for [r reports :when (seq (:errors r))]
+          (str (last4 (:address r)) ": could not load " (str/join ", " (sort (map name (keys (:errors r)))))))
+        (for [[d i] denoms :when (:failed? i)]
+          (str d ": asset info lookup failed; it may not be valued")))))
 
 (defn chain-head [ctx]
   (p/let [r (get-json ctx "/cosmos/base/tendermint/v1beta1/blocks/latest")]
@@ -454,7 +494,8 @@
 (defn portfolio
   "Reports for the given addresses. With :include-groups? also discovers group
    policy accounts the addresses are members of and keeps the non-empty ones.
-   -> {:head :reports [...] :denoms {denom info} :totals {:holdings :prime}}"
+   :warnings lists what couldn't be loaded (totals may then be too low).
+   -> {:head :reports [...] :denoms {denom info} :totals {:holdings :prime} :warnings [...]}"
   [ctx addrs {:keys [include-groups?]}]
   (p/let [head     (chain-head ctx)
           pools    (p/catch (prime-pools ctx) (fn [_] []))
@@ -473,8 +514,11 @@
           denoms   (apply resolve-denoms ctx
                           (concat (map :total reports) (map :held reports) (map :prime-total reports)
                                   (keep (comp :still-vesting :vesting) reports)))]
+    ;; retry failed pools on the next load
+    (when (some :error pools) (reset! prime-cache nil))
     {:head head
      :pools pools
+     :warnings (load-warnings addrs pools found reports denoms)
      :reports reports
      :hidden-empty (count (filter empty-report? extra))
      :denoms denoms
@@ -482,7 +526,7 @@
               :prime (apply merge-coins (map :prime-total reports))}}))
 
 (defn reset-caches! []
-  (reset! prime-cache nil) (reset! bond-denom nil) (reset! denom-cache {}))
+  (reset! prime-cache nil) (reset! bond-denom nil) (reset! denom-cache {}) (reset! timeouts {}))
 
 ;; ============================================================ USD prices (Figure Markets)
 
@@ -493,7 +537,7 @@
    (fixed if configured). :fixed-usd overrides markets; :peg-check reports how far
    the market price of a fixed symbol is from its fixed value."
   [{:keys [url field fixed-usd assume-usd peg-check peg-tolerance]}]
-  (-> (js/fetch url (clj->js {:headers {"Accept" "application/json"}}))
+  (-> (fetch-t url {:headers {"Accept" "application/json"}})
       (.then (fn [resp]
                (if (= 200 (.-status resp))
                  (.json resp)
@@ -538,7 +582,7 @@
   [{:keys [url path source]} syms]
   (p/let [rs (p/all
               (for [s syms]
-                (-> (js/fetch (str/replace url "{SYM}" (js/encodeURIComponent s)))
+                (-> (fetch-t (str/replace url "{SYM}" (js/encodeURIComponent s)) {})
                     (.then (fn [r] (when (= 200 (.-status r)) (.json r))))
                     (.then (fn [j]
                              (when-let [a (some-> j (js->clj :keywordize-keys true) (get-in path))]

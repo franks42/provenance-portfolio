@@ -554,6 +554,10 @@
   (let [{:keys [result error loading?]} @app]
     [:div
      (when error [:section.card [:div.bad error]])
+     (when-let [ws (seq (:warnings result))]
+       [:section.card
+        [:div.bad "⚠ Some data could not be loaded, so totals may be too low. Refresh to try again."]
+        [:ul.small (for [w ws] ^{:key w} [:li w])]])
      (when result
        (let [infos (:denoms result)
              pools (:pools result)]

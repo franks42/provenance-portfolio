@@ -8,6 +8,8 @@
 ;;   --no-groups              don't look for group accounts the addresses control
 ;;   --no-prices              skip USD valuation
 ;;   --activity               add recent transactions per account (slower)
+;;   --accounts PATH|-        read addresses from an EDN file, or stdin with -:
+;;                            {:label "pb1..."} or ["pb1..." "pb1...~label"]
 ;;   --config PATH            endpoints file (default: endpoints.edn next to src/)
 ;;   --help
 ;;
@@ -26,11 +28,45 @@
 
 (def usage
   (str "Usage: npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn] [--no-groups] [--no-prices] [--activity]\n"
-       "                                          [--config endpoints.edn] ADDRESS[~label] ...\n"))
+       "                                          [--config endpoints.edn] [--accounts FILE|-] ADDRESS[~label] ...\n"))
 
 ;; ============================================================ args & config
 
 (def address-re #"^(pb|tp)1[02-9ac-hj-np-z]{38,58}$")
+
+(defn parse-accounts
+  "EDN text -> {:accounts [{:address :label}]} or {:error msg}. Takes a map
+   {:label \"pb1...\"} or a vector of \"pb1...\" / \"pb1...~label\".
+   Errors never repeat the input: it's the user's private data."
+  [txt]
+  (let [txt (str/replace txt #"[“”]" "\"") ; macOS text fields may curl quotes
+        v   (try (edn/read-string txt) (catch :default _ nil))
+        as  (cond
+              (map? v)        (for [[k a] v] {:address a :label (if (keyword? k) (name k) (str k))})
+              (sequential? v) (for [s v :let [[a l] (str/split (str s) #"~" 2)]] {:address a :label l}))
+        bad (keep-indexed (fn [i {:keys [address]}]
+                            (when-not (and (string? address) (re-matches address-re address)) (inc i)))
+                          as)]
+    (cond
+      (empty? as) {:error "--accounts: expected EDN like {:main \"pb1...\", :savings \"pb1...\"}"}
+      (seq bad)   {:error (str "--accounts: not a Provenance address: entry " (str/join ", " bad))}
+      :else       {:accounts (vec as)})))
+
+(defn load-accounts
+  "Add the accounts from --accounts (if given) to the options."
+  [{:keys [accounts-from] :as o}]
+  (if (or (nil? accounts-from) (:error o) (:help? o))
+    o
+    (let [r (try (parse-accounts (fs/readFileSync (if (= "-" accounts-from) 0 accounts-from) "utf8"))
+                 (catch :default _ {:error (str "--accounts: cannot read " (if (= "-" accounts-from) "stdin" accounts-from))}))]
+      (if (:error r) (merge o r) (update o :accounts into (:accounts r))))))
+
+(defn unique-accounts
+  "Each address once (first label wins), so nothing is counted twice."
+  [accounts]
+  (:out (reduce (fn [{:keys [seen] :as m} {:keys [address] :as a}]
+                  (if (seen address) m (-> m (update :seen conj address) (update :out conj a))))
+                {:seen #{} :out []} accounts)))
 
 (defn parse-args [args]
   (loop [[a & more :as as] args
@@ -40,6 +76,9 @@
       (= a "--help") (assoc o :help? true)
       (= a "--format") (recur (rest more) (assoc o :format (first more)))
       (= a "--config") (recur (rest more) (assoc o :config (first more)))
+      (= a "--accounts") (if (seq more)
+                           (recur (rest more) (assoc o :accounts-from (first more)))
+                           (assoc o :error "--accounts needs a file, or - for stdin"))
       (= a "--no-groups") (recur more (assoc o :groups? false))
       (= a "--no-prices") (recur more (assoc o :prices? false))
       (= a "--activity") (recur more (assoc o :activity? true))
@@ -199,24 +238,27 @@
                                  :assumed (vec (sort (for [[s v] px :when (:assumed? v)] s)))}
                              :else nil)
                :hidden-empty-group-accounts (:hidden-empty result)
-               :warnings (vec (for [{:keys [symbol market fixed]} alarms]
-                                (str symbol " trades at $" market ", away from its $" fixed " value")))}]
+               :incomplete (boolean (seq (:warnings result)))
+               :warnings (vec (concat (:warnings result)
+                                      (for [{:keys [symbol market fixed]} alarms]
+                                        (str symbol " trades at $" market ", away from its $" fixed " value"))))}]
     (case fmt
       "json" (js/JSON.stringify (clj->js (assoc meta :tree (node->data infos px reps tree))) nil 2)
       "edn"  (pr-str (assoc meta :tree (node->data infos px reps tree)))
       (str/join "\n"
                 (concat [(str "Block " (:height head) " · " (:time head) " · " (:chain-id head) " · data unverified (REST)")]
+                        (when (:incomplete meta) ["! INCOMPLETE: some data could not be loaded, totals may be too low (see warnings below)"])
                         (tree-text infos px tree 0)
                         (when-let [e (not-empty (get-in meta [:prices :estimated]))]
                           [(str "Estimated prices (no Figure market): "
                                 (str/join ", " (for [[s v] (sort e)] (str s " $" v))))])
                         (when (:error prices) [(str "Prices unavailable: " (:error prices))])
-                        (:warnings meta))))))
+                        (map #(str "! " %) (:warnings meta)))))))
 
 ;; ============================================================ main
 
 (defn main [args]
-  (let [o (parse-args args)]
+  (let [o (-> (parse-args args) load-accounts (update :accounts unique-accounts))]
     (cond
       (:help? o) (do (print usage) (js/process.exit 0))
       (:error o) (do (binding [*print-fn* *print-err-fn*] (println (:error o)) (print usage)) (js/process.exit 2))

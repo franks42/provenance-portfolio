@@ -43,7 +43,7 @@
    Nodes answer a request for block 1 with \"lowest height is N\"."
   [ctx]
   (let [base (:rest (first (:endpoints ctx)))]
-    (-> (js/fetch (str base "/cosmos/base/tendermint/v1beta1/blocks/1"))
+    (-> (c/fetch-t (str base "/cosmos/base/tendermint/v1beta1/blocks/1") {})
         (.then #(.text %))
         (.then (fn [txt]
                  (if-let [[_ h] (re-find #"lowest height is (\d+)" txt)]

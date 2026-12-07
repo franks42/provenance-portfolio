@@ -18,7 +18,7 @@ signing. It cannot move funds, and you should not try to make it.
 Needs Node 18+ (nbb is fetched by `npx`). From the repo root:
 
 ```
-npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn] [--no-groups] [--no-prices] [--activity] ADDRESS[~label] ...
+npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn] [--no-groups] [--no-prices] [--activity] [--accounts FILE|-] ADDRESS[~label] ...
 ```
 
 - `tree` (default): indented text for people.
@@ -28,11 +28,13 @@ npx nbb -cp src bin/portfolio.cljs [--format tree|json|edn] [--no-groups] [--no-
 - Endpoints, prices and asset classes come from `endpoints.edn`
   (`--config PATH` to use another file).
 - `--activity` adds each account's recent transactions (see below).
+- `--accounts -` reads addresses from stdin as EDN, `{:label "pb1..."}` or
+  `["pb1..."]`, which keeps them out of the process list and shell history.
 - A run makes roughly 50–150 HTTP requests and takes 10–30 s.
 
 ## Privacy
 
-Addresses are the user's data. Pass them as arguments only. Don't write them
+Addresses are the user's data. Pass them as arguments or via `--accounts -` only. Don't write them
 into files, commits or logs unless the user asks. Refer to accounts by the last
 4 characters of the address (`…ab12`), which is how the output labels them.
 
@@ -113,6 +115,9 @@ Limits:
 - Data is unverified REST from public nodes, not light-client verified.
   `errors` on an account means some sections failed and are missing from its
   totals.
+- `! INCOMPLETE` (JSON `"incomplete": true`): something could not be loaded, so
+  totals may be too low; `warnings` says what. Run it again before relying on
+  the numbers, and tell the user if it persists. The exit code is still 0.
 - Rounded USD values can differ by a few cents from the totals, which are
   computed before rounding.
 
